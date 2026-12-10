@@ -18,6 +18,8 @@ actor Preprocessor {
 
     private let context = CIContext(options: [.useSoftwareRenderer: false])
 
+    private lazy var softwareContext = CIContext(options: [.useSoftwareRenderer: true])
+
     func process(image: SendableImage, options: ImagePreprocessOptions) throws -> SendableImage {
         try Task.checkCancellation()
         guard !options.isNoOp else { return image }
@@ -46,8 +48,8 @@ actor Preprocessor {
 
         let rect = ci.extent
         guard !rect.isInfinite, !rect.isEmpty,
-              let out = context.createCGImage(ci, from: rect) else {
-            return image
+              let out = context.createCGImage(ci, from: rect) ?? softwareContext.createCGImage(ci, from: rect) else {
+            throw CocoaError(.coderInvalidValue, userInfo: [NSLocalizedDescriptionKey: "Core Image could not render the requested preprocessing."])
         }
         try Task.checkCancellation()
         return SendableImage(cgImage: out)

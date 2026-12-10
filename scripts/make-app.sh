@@ -16,13 +16,16 @@ BUNDLE_ID="com.davidhucul.ocrstudio"
 BIN_NAME="OCRStudio"
 CONFIG="${1:-release}"
 BUILD_DIR="$ROOT/.build/$CONFIG"
-APP_DIR="$ROOT/dist/$APP_NAME.app"
+FINAL_DIR="$ROOT/dist/$APP_NAME.app"
 
 echo "==> Building OCR Studio ($CONFIG)…"
 ( cd "$ROOT" && swift build -c "$CONFIG" )
 
 echo "==> Assembling app bundle…"
-rm -rf "$APP_DIR"
+mkdir -p "$ROOT/dist"
+STAGE="$(mktemp -d "$ROOT/dist/.app-build.XXXXXX")"
+trap 'rm -rf "$STAGE"' EXIT
+APP_DIR="$STAGE/$APP_NAME.app"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 cp "$BUILD_DIR/$BIN_NAME" "$APP_DIR/Contents/MacOS/$BIN_NAME"
 cp "$ROOT/Resources/Info.plist" "$APP_DIR/Contents/Info.plist"
@@ -49,6 +52,25 @@ if ! codesign --force --options runtime --timestamp=none --sign "$IDENTITY" "$AP
   codesign --force --sign "$IDENTITY" "$APP_DIR"
 fi
 
+codesign --verify --deep --strict "$APP_DIR"
+# Publish on the same volume. A successful swap leaves the old app in STAGE.
+python3 - "$APP_DIR" "$FINAL_DIR" <<'PYTHON'
+import ctypes
+import os
+import sys
+
+source, destination = map(os.fsencode, sys.argv[1:])
+if os.path.lexists(destination):
+    libc = ctypes.CDLL(None, use_errno=True)
+    swap = libc.renamex_np
+    swap.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
+    swap.restype = ctypes.c_int
+    if swap(source, destination, 0x00000002) != 0:  # Darwin RENAME_SWAP
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+else:
+    os.rename(source, destination)
+PYTHON
 echo "==> Done."
-echo "    App:  $APP_DIR"
-echo "    Run:  open \"$APP_DIR\""
+echo "    App:  $FINAL_DIR"
+echo "    Run:  open \"$FINAL_DIR\""

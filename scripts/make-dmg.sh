@@ -109,8 +109,11 @@ DEVICE=""
 
 # 6. Compress to the final read-only DMG.
 echo "==> Compressing DMG…"
-rm -f "$DMG_PATH"
-hdiutil convert "$TMPDMG" -format UDZO -imagekey zlib-level=9 -o "$DMG_PATH" >/dev/null
+STAGED_FINAL="$(mktemp -d "$ROOT/dist/.dmg-build.XXXXXX")"
+trap 'rm -rf "$STAGED_FINAL"; cleanup' EXIT
+hdiutil convert "$TMPDMG" -format UDZO -imagekey zlib-level=9 -o "$STAGED_FINAL/final.dmg" >/dev/null
+hdiutil verify "$STAGED_FINAL/final.dmg" >/dev/null
+mv -f "$STAGED_FINAL/final.dmg" "$DMG_PATH"
 
 echo "==> Done."
 echo "    Installer: $DMG_PATH"

@@ -88,11 +88,11 @@ final class ScannerService: NSObject, ObservableObject {
     private var activeScanner: ICScannerDevice?
     private var lifecycle = ScanLifecycle()
     private var completionError: Error?
-    private var unclosedScanners: Set<ObjectIdentifier> = []
+    private let unclosedScanners = NSHashTable<ICDevice>.weakObjects()
     private var watchdogID = UUID()
     private var jobDirectory: URL?
     private var pendingOptions: ScanJobOptions?
-    private var onPage: ((URL) -> Void)?
+    private var onPage: ((URL, Bool) -> Void)?
     private var onComplete: ((Error?) -> Void)?
 
     /// Fires if the device stops answering mid-handshake. Every exit from a scan
@@ -155,12 +155,12 @@ final class ScannerService: NSObject, ObservableObject {
     /// `onComplete` fires once when the whole job finishes (nil error == success).
     func scan(scannerID: String,
               options: ScanJobOptions,
-              onPage: @escaping (URL) -> Void,
+              onPage: @escaping (URL, Bool) -> Void,
               onComplete: @escaping (Error?) -> Void) {
         guard !isScanning else { onComplete(ScannerError.busy); return }
         guard let scanner = devicesByID[scannerID] else { onComplete(ScannerError.notFound); return }
 
-        guard !unclosedScanners.contains(ObjectIdentifier(scanner)) else {
+        guard !unclosedScanners.contains(scanner) else {
             onComplete(ScannerError.deviceError("The previous scanner session has not closed. Reconnect the scanner."))
             return
         }
@@ -201,7 +201,7 @@ final class ScannerService: NSObject, ObservableObject {
             guard let self, self.isScanning, self.watchdogID == id else { return }
             if self.lifecycle.phase == .closing {
                 if let scanner = self.activeScanner {
-                    self.unclosedScanners.insert(ObjectIdentifier(scanner))
+                    self.unclosedScanners.add(scanner)
                 }
                 self.completionError = self.completionError ?? ScannerError.timedOut
                 self.complete()
@@ -346,6 +346,7 @@ extension ScannerService: ICDeviceBrowserDelegate {
 
     func deviceBrowser(_ browser: ICDeviceBrowser, didRemove device: ICDevice, moreGoing: Bool) {
         if let scanner = device as? ICScannerDevice {
+            unclosedScanners.remove(scanner)
             let objectID = ObjectIdentifier(scanner)
             if let key = deviceIDs.removeValue(forKey: objectID) ?? scanner.uuidString {
                 devicesByID[key] = nil
@@ -391,32 +392,30 @@ extension ScannerService: ICScannerDeviceDelegate {
     // ICDeviceDelegate — optional
     func device(_ device: ICDevice, didOpenSessionWithError error: Error?) {
         guard isScanning, device === activeScanner else { return }
+        if let error, lifecycle.phase == .opening || lifecycle.phase == .cancelling {
+            completionError = lifecycle.phase == .cancelling ? CancellationError() : error
+            complete()
+            return
+        }
         if lifecycle.phase == .cancelling { finish(CancellationError()); return }
         guard lifecycle.phase == .opening else { return }
-        if let error { finish(error); return }
         guard lifecycle.opened() else { return }
         armWatchdog()
-        // Otherwise wait for `scannerDeviceDidBecomeAvailable`.
+        // The device-ready callback can now advance to unit selection.
     }
 
     func device(_ device: ICDevice, didCloseSessionWithError error: Error?) {
-        if error == nil { unclosedScanners.remove(ObjectIdentifier(device)) }
+        if error == nil { unclosedScanners.remove(device) }
         guard device === activeScanner, lifecycle.phase == .closing else { return }
         if let error {
-            unclosedScanners.insert(ObjectIdentifier(device))
+            unclosedScanners.add(device)
             completionError = completionError ?? error
         }
         complete()
     }
 
     func deviceDidBecomeReady(_ device: ICDevice) {
-        // Some devices signal readiness here; the scanner-specific callback below
-        // is the authoritative gate, so we wait for it.
-    }
-
-    // ICScannerDeviceDelegate
-    func scannerDeviceDidBecomeAvailable(_ scanner: ICScannerDevice) {
-        guard isScanning, scanner === activeScanner else { return }
+        guard isScanning, let scanner = activeScanner, scanner === device else { return }
         guard lifecycle.available(), let options = pendingOptions else { return }
         armWatchdog()   // progress — the device is alive
 
@@ -448,7 +447,7 @@ extension ScannerService: ICScannerDeviceDelegate {
         guard isScanning, scanner === activeScanner else { return }
         guard lifecycle.phase == .scanning || lifecycle.phase == .cancelling else { return }
         if lifecycle.phase == .scanning { armWatchdog() }
-        onPage?(url)     // one call per page (e.g. each ADF / duplex side)
+        onPage?(url, scanner.selectedFunctionalUnit is ICScannerFunctionalUnitDocumentFeeder)     // one call per page (e.g. each ADF / duplex side)
     }
 
     func scannerDevice(_ scanner: ICScannerDevice, didCompleteScanWithError error: Error?) {

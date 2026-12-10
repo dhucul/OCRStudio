@@ -49,6 +49,9 @@ private struct ImageWithBoxes: View {
                 if showBoxes, let ocr = page.ocr {
                     Canvas { context, _ in
                         for line in ocr.lines {
+                            if line.words.isEmpty {
+                                context.stroke(Path(scaled(line.box, scale)), with: .color(.blue.opacity(0.55)), lineWidth: 1)
+                            }
                             for word in line.words {
                                 let r = scaled(word.box, scale)
                                 context.stroke(Path(r),

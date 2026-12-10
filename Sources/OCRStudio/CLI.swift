@@ -43,14 +43,25 @@ enum HeadlessCLI {
     static func runIfRequested() -> Int32? {
         let args = CommandLine.arguments
 
-        if args.contains("--list-scanners") {
+        let commands = ["--ocr", "--ink", "--make-docx", "--list-scanners", "--scanner-info"]
+        let requested = args.dropFirst().filter(commands.contains)
+        guard !requested.isEmpty else { return nil }
+        guard requested.count == 1, args[1] == requested[0] else {
+            return usage("Expected one headless command as the first argument.")
+        }
+        if ["--list-scanners", "--scanner-info"].contains(args[1]), args.count != 2 {
+            return usage("Scanner diagnostics take no arguments.")
+        }
+        if ["--ink", "--make-docx"].contains(args[1]), args.count != 3 {
+            return usage("Expected exactly one path.")
+        }
+        if args[1] == "--list-scanners" {
             ScannerLister.run()
             return EXIT_SUCCESS
         }
 
         if args.contains("--scanner-info") {
-            ScannerInspector.run()
-            return EXIT_SUCCESS
+            return ScannerInspector.run() ? EXIT_SUCCESS : EXIT_FAILURE
         }
 
         if let i = args.firstIndex(of: "--ink") {
@@ -172,6 +183,7 @@ enum HeadlessCLI {
             let jobs = JobManager()
             let settings = Settings.load()
             var pages: [ProcessedPage] = []
+            var retainedBytes = 0
             var failed = 0
             for input in inputs {
                 // Keep what succeeded — one unreadable file shouldn't discard the
@@ -179,13 +191,14 @@ enum HeadlessCLI {
                 do {
                     let report = try await jobs.processReport(
                         url: input, settings: settings, cropToContent: cropToContent,
-                        maximumRetainedBytes: RasterBudget.maximumBytes - pages.reduce(0) { $0 + $1.retainedBytes }
+                        maximumRetainedBytes: RasterBudget.maximumBytes - retainedBytes
                     )
                     let produced = report.pages
                     if !report.failures.isEmpty {
                         failed += 1
                         writeError("• \(input.lastPathComponent): " + report.failures.joined(separator: "; "))
                     }
+                    retainedBytes += produced.reduce(0) { $0 + $1.retainedBytes }
                     pages.append(contentsOf: produced)
                     print("• \(input.lastPathComponent): \(produced.count) page(s)"
                           + (cropToContent ? " [crop]" : ""))
@@ -303,8 +316,9 @@ final class ScannerInspector: NSObject, ICDeviceBrowserDelegate, ICScannerDevice
     private let browser = ICDeviceBrowser()
     private var scanner: ICScannerDevice?
     private var done = false
+    private var succeeded = false
 
-    static func run() {
+    static func run() -> Bool {
         let insp = ScannerInspector()
         insp.browser.delegate = insp
         insp.browser.browsedDeviceTypeMask = ScannerService.scannerBrowseMask
@@ -315,11 +329,12 @@ final class ScannerInspector: NSObject, ICDeviceBrowserDelegate, ICScannerDevice
             RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.2))
         }
         if !insp.done { print("Timed out — no scanner, or a session couldn't be opened from the CLI.") }
-        insp.scanner?.requestCloseSession()
+        if insp.scanner?.hasOpenSession == true { insp.scanner?.requestCloseSession() }
         insp.browser.stop()
         // Let the close-session request actually reach the device — otherwise the
         // process exits first and the scanner reports "busy" on the next run.
         HeadlessCLI.drainRunLoop(2)
+        return insp.succeeded
     }
 
     func deviceBrowser(_ b: ICDeviceBrowser, didAdd device: ICDevice, moreComing: Bool) {
@@ -333,26 +348,25 @@ final class ScannerInspector: NSObject, ICDeviceBrowserDelegate, ICScannerDevice
     func didRemove(_ device: ICDevice) {}
     func device(_ device: ICDevice, didEncounterError error: Error?) {
         print("device error: \(error?.localizedDescription ?? "?")")
-        scanner?.requestCloseSession()
         done = true
     }
     func device(_ device: ICDevice, didOpenSessionWithError error: Error?) {
         if let error { print("open-session error: \(error.localizedDescription)"); done = true }
-        else { print("session opened; waiting for available…") }
+        else { print("Session opened; waiting for device readiness…") }
     }
     func device(_ device: ICDevice, didCloseSessionWithError error: Error?) {}
 
-    func scannerDeviceDidBecomeAvailable(_ s: ICScannerDevice) {
+    func deviceDidBecomeReady(_ device: ICDevice) {
+        guard let s = scanner, s === device, !done else { return }
         let types = s.availableFunctionalUnitTypes.map { $0.intValue }
         print("available functional unit types: \(types)  (0=flatbed, 3=feeder)")
         // Select whatever the device actually has (this one is feeder-only).
-        let t = ICScannerFunctionalUnitType(rawValue: types.first.map(UInt.init) ?? 0) ?? .flatbed
+        guard let t = s.availableFunctionalUnitTypes.compactMap({ ICScannerFunctionalUnitType(rawValue: $0.uintValue) }).first else { done = true; return }
         s.requestSelect(t)
     }
     func scannerDevice(_ s: ICScannerDevice, didSelect unit: ICScannerFunctionalUnit, error: Error?) {
         if let error {
             print("select error: \(error.localizedDescription)")
-            s.requestCloseSession()
             done = true
             return
         }
@@ -368,13 +382,10 @@ final class ScannerInspector: NSObject, ICDeviceBrowserDelegate, ICScannerDevice
             print("USLetter supported: \(supported.contains(Int(ICScannerDocumentType.typeUSLetter.rawValue)))  "
                   + "A4: \(supported.contains(Int(ICScannerDocumentType.typeA4.rawValue)))  "
                   + "Legal: \(supported.contains(Int(ICScannerDocumentType.typeUSLegal.rawValue)))")
-            adf.documentType = .typeUSLetter
-            print("documentType (after):  \(adf.documentType.rawValue)  (3 = USLetter)")
-            print("documentSize (after):  \(adf.documentSize.width) x \(adf.documentSize.height) in  <-- should be ~8.5 x 11")
         } else {
             print("scanArea (default):     \(unit.scanArea)")
         }
-        s.requestCloseSession()
+        succeeded = true
         done = true
     }
 }

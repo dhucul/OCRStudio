@@ -21,11 +21,12 @@ enum Geometry {
 
     /// Pixel rect (top-left origin) → PDF point rect (bottom-left origin).
     /// `scale` maps pixels to points (= 72 / dpi).
-    static func pdfRect(fromPixelTopLeft r: CGRect, imageHeight: Int, scale: CGFloat) -> CGRect {
+    static func pdfRect(fromPixelTopLeft r: CGRect, imageHeight: Int, scale: CGFloat, scaleY: CGFloat? = nil) -> CGRect {
         let x = r.minX * scale
         let pdfW = r.width * scale
-        let pdfH = r.height * scale
-        let y = (CGFloat(imageHeight) - r.maxY) * scale   // flip Y back to bottom-left
+        let sy = scaleY ?? scale
+        let pdfH = r.height * sy
+        let y = (CGFloat(imageHeight) - r.maxY) * sy   // flip Y back to bottom-left
         return CGRect(x: x, y: y, width: pdfW, height: pdfH)
     }
 }

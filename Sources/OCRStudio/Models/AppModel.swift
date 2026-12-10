@@ -10,10 +10,12 @@ final class PageVM: Identifiable {
     let id = UUID()
     let originalImage: SendableImage   // untouched source; re-run the pipeline from here
     var image: SendableImage           // image OCR ran on (display + box + PDF source)
+    var verticalDPI: Double?
     var dpi: Double
     var sourceName: String
     var cropToContent: Bool
     var isScanned: Bool = false
+    var preparedBackingBytes: Int?
 
     /// Recognized text — replaced whenever OCR (re)runs. Edits flow into editedText.
     ///
@@ -44,6 +46,8 @@ final class PageVM: Identifiable {
     convenience init(_ p: ProcessedPage) {
         self.init(originalImage: p.original, image: p.image, dpi: p.dpi,
                   sourceName: p.sourceName, ocr: p.ocr, cropToContent: p.cropToContent)
+        self.verticalDPI = p.verticalDPI
+        self.preparedBackingBytes = p.preparedBackingBytes
         self.isScanned = p.isScanned
     }
 
@@ -54,8 +58,8 @@ final class PageVM: Identifiable {
     var processed: ProcessedPage? {
         guard let ocr else { return nil }
         return ProcessedPage(image: image, original: originalImage, dpi: dpi,
-                             ocr: ocr, sourceName: sourceName, cropToContent: cropToContent,
-                             isScanned: isScanned)
+                             ocr: ocr, sourceName: sourceName, verticalDPI: verticalDPI, cropToContent: cropToContent,
+                             isScanned: isScanned, preparedBackingBytes: preparedBackingBytes)
     }
 }
 
@@ -75,6 +79,11 @@ final class AppModel {
     var settings: Settings = .load() {
         didSet {
             scheduleSettingsSave()
+            if oldValue.outputDirectory != settings.outputDirectory {
+                let directory = settings.outputDirectory
+                let jobs = self.jobs
+                Task { await jobs.retainPendingSidecars(for: nil, directory: directory) }
+            }
             if oldValue.watchFolder != settings.watchFolder, watchRequested {
                 configureWatch(folder: settings.watchFolder)
             }
@@ -111,7 +120,19 @@ final class AppModel {
     var selectedPage: PageVM? { pages.first { $0.id == selectedPageID } }
     var hasPages: Bool { !pages.isEmpty }
     var ocrResults: [OCRPageResult] { pages.compactMap(\.ocr) }
-    private var retainedBytes: Int { pages.compactMap(\.processed).reduce(0) { $0 + $1.retainedBytes } }
+    @ObservationIgnored private var jobRetainedBytes = 0
+    @ObservationIgnored private var jobPages: [PageVM.ID: PageVM] = [:]
+
+    private func appendProcessed(_ added: [ProcessedPage]) {
+        jobRetainedBytes += added.reduce(0) { $0 + $1.retainedBytes }
+        pages.append(contentsOf: added.map(PageVM.init))
+    }
+
+    private func accountForRemoval(_ page: PageVM) {
+        guard isBusy else { return }
+        jobPages.removeValue(forKey: page.id)
+        jobRetainedBytes -= page.processed?.retainedBytes ?? 0
+    }
 
     // MARK: Open files
 
@@ -130,7 +151,7 @@ final class AppModel {
 
     func importFiles(_ urls: [URL]) {
         guard !urls.isEmpty, !isBusy else { return }
-        runJob("Reading \(urls.count) file(s)…") { [settings] in
+        runJob("Reading \(urls.count) file(s)…", tracksPages: true) { [settings] in
             var loaded = 0
             var failures: [String] = []
             for url in urls {
@@ -138,9 +159,9 @@ final class AppModel {
                 do {
                     let report = try await self.jobs.processReport(
                         url: url, settings: settings,
-                        maximumRetainedBytes: RasterBudget.maximumBytes - self.retainedBytes)
+                        maximumRetainedBytes: RasterBudget.maximumBytes - self.jobRetainedBytes)
                     try Task.checkCancellation()
-                    self.pages.append(contentsOf: report.pages.map(PageVM.init))
+                    self.appendProcessed(report.pages)
                     loaded += report.pages.count
                     failures.append(contentsOf: report.failures.map { "\(url.lastPathComponent): \($0)" })
                     if self.selectedPageID == nil { self.selectedPageID = self.pages.first?.id }
@@ -157,23 +178,25 @@ final class AppModel {
     /// original using the current settings, so changing preprocessing/OCR options
     /// takes effect without compounding earlier preprocessing.
     func rerunOCR() {
-        let snapshot = pages.map { ($0.id, $0.originalImage, $0.dpi, $0.sourceName, $0.cropToContent, $0.isScanned) }
+        let snapshot = pages.map { ($0.id, $0.originalImage, $0.dpi, $0.verticalDPI, $0.sourceName, $0.cropToContent, $0.isScanned) }
         guard !snapshot.isEmpty else { return }
-        runJob("Recognizing text…") { [settings] in
+        runJob("Recognizing text…", tracksPages: true) { [settings] in
             var completed = 0
             var failures: [String] = []
-            for (id, original, dpi, name, previousCrop, scanned) in snapshot {
+            for (id, original, dpi, verticalDPI, name, previousCrop, scanned) in snapshot {
                 try Task.checkCancellation()
                 do {
                     let crop = scanned ? settings.autoCropScannedPages : previousCrop
-                    let p = try await self.jobs.processImage(original, dpi: dpi, name: name,
+                    let p = try await self.jobs.processImage(original, dpi: dpi, verticalDPI: verticalDPI, name: name,
                                                              settings: settings, cropToContent: crop)
                     try Task.checkCancellation()
-                    if let page = self.pages.first(where: { $0.id == id }) {
+                    if let page = self.jobPages[id] {
                         let oldBytes = page.processed?.retainedBytes ?? 0
-                        guard self.retainedBytes - oldBytes + p.retainedBytes <= RasterBudget.maximumBytes else {
+                        guard self.jobRetainedBytes - oldBytes + p.retainedBytes <= RasterBudget.maximumBytes else {
                             throw PipelineError.memoryLimit(URL(fileURLWithPath: name))
                         }
+                        self.jobRetainedBytes += p.retainedBytes - oldBytes
+                        page.preparedBackingBytes = p.preparedBackingBytes
                         page.image = p.image
                         page.ocr = p.ocr
                         page.cropToContent = crop
@@ -228,18 +251,22 @@ final class AppModel {
 
         let scanSettings = settings
         var scannedURLs: [URL] = []
+        var usedFeeder = false
         isBusy = true
         status = "Scanning…"
         scanner.scan(scannerID: scannerID, options: options,
-                     onPage: { url in scannedURLs.append(url) },
+                     onPage: { url, isFeeder in
+                         scannedURLs.append(url)
+                         usedFeeder = isFeeder
+                     },
                      onComplete: { [weak self] error in
-            self?.finishScan(captured: scannedURLs, error: error, settings: scanSettings)
+            self?.finishScan(captured: scannedURLs, error: error, settings: scanSettings, usedFeeder: usedFeeder)
         })
     }
 
     /// Captures are already durable in Application Support. Only remove a source
     /// after all its readable pages have been committed without any page failures.
-    func finishScan(captured urls: [URL], error: Error?, settings: Settings) {
+    func finishScan(captured urls: [URL], error: Error?, settings: Settings, usedFeeder: Bool = false) {
         recoveryFiles.append(contentsOf: urls.filter { !recoveryFiles.contains($0) })
         isBusy = false
         guard !isShuttingDown else { return }
@@ -252,7 +279,7 @@ final class AppModel {
             return
         }
         let scanWarning = error.map { " · Scanner stopped: \($0.localizedDescription)" } ?? ""
-        runJob("Recognizing \(urls.count) captured page(s)…") {
+        runJob("Recognizing \(urls.count) captured page(s)…", tracksPages: true) {
             var loaded = 0
             var blanks = 0
             var failures: [String] = []
@@ -261,19 +288,28 @@ final class AppModel {
                 do {
                     let report = try await self.jobs.processReport(
                         url: url, settings: settings, cropToContent: settings.autoCropScannedPages,
-                        isScanned: true, maximumRetainedBytes: RasterBudget.maximumBytes - self.retainedBytes)
+                        isScanned: true, maximumRetainedBytes: RasterBudget.maximumBytes - self.jobRetainedBytes)
                     var accepted: [ProcessedPage] = []
                     for page in report.pages {
-                        if settings.skipBlankPages, await self.jobs.isBlankPage(page) { blanks += 1 }
+                        if usedFeeder, settings.skipBlankPages, await self.jobs.isBlankPage(page) { blanks += 1 }
                         else { accepted.append(page) }
                     }
                     try Task.checkCancellation()
-                    self.pages.append(contentsOf: accepted.map(PageVM.init))
+                    self.appendProcessed(accepted)
                     loaded += accepted.count
                     if self.selectedPageID == nil { self.selectedPageID = self.pages.first?.id }
                     failures.append(contentsOf: report.failures)
                     if report.failures.isEmpty {
-                        self.removeScanFiles([url])
+                        do { try FileManager.default.removeItem(at: url) }
+                        catch {
+                            failures.append("Could not remove recovered capture " + url.lastPathComponent + ": " + error.localizedDescription)
+                            continue
+                        }
+                        let directory = url.deletingLastPathComponent()
+                        if directory.deletingLastPathComponent().standardizedFileURL == ScannerService.recoveryDirectory.standardizedFileURL,
+                           (try? FileManager.default.contentsOfDirectory(atPath: directory.path).isEmpty) == true {
+                            try? FileManager.default.removeItem(at: directory)
+                        }
                         self.recoveryFiles.removeAll { $0 == url }
                     }
                 } catch is CancellationError { throw CancellationError() }
@@ -315,14 +351,19 @@ final class AppModel {
         isWatching = false
         status = folder == nil ? "Stopping watch…" : "Starting watch…"
 
-        watchConfigurationTask = Task {
+        watchConfigurationTask = Task { [self] in
             _ = await previousTask?.result
             guard !Task.isCancelled, requestID == watchRequestID else { return }
             await watcher.stop()
+            await jobs.retainPendingSidecars(for: [], directory: nil)
             guard !Task.isCancelled, requestID == watchRequestID else { return }
             guard let folder else { status = "Stopped watching"; return }
 
-            await watcher.setHandler { [weak self] url in
+            await watcher.setHandler(onInventory: { [weak self] sources in
+                guard let self else { return }
+                let directory = await self.settings.outputDirectory
+                await self.jobs.retainPendingSidecars(for: sources, directory: directory)
+            }) { [weak self] url in
                 guard let self, !self.isShuttingDown, requestID == self.watchRequestID,
                       !Task.isCancelled else { return false }
                 let settings = self.settings
@@ -439,12 +480,15 @@ final class AppModel {
     // MARK: Page management (batch curation)
 
     func deletePage(_ id: PageVM.ID) {
-        pages.removeAll { $0.id == id }
+        guard let index = pages.firstIndex(where: { $0.id == id }) else { return }
+        accountForRemoval(pages[index])
+        pages.remove(at: index)
         if selectedPageID == id { selectedPageID = pages.first?.id }
     }
 
     func deletePages(atOffsets offsets: IndexSet) {
         let removed = Set(offsets.map { pages[$0].id })
+        for offset in offsets { accountForRemoval(pages[offset]) }
         pages.remove(atOffsets: offsets)
         if let sel = selectedPageID, removed.contains(sel) { selectedPageID = pages.first?.id }
     }
@@ -461,12 +505,6 @@ final class AppModel {
                 try AtomicFile.write(Data(string.utf8), to: url)
             }
             return "Saved \(url.lastPathComponent)"
-        }
-    }
-
-    private func removeScanFiles(_ urls: [URL]) {
-        for url in urls {
-            try? FileManager.default.removeItem(at: url)
         }
     }
 
@@ -489,12 +527,14 @@ final class AppModel {
     }
 
     /// Run async work with busy/status bookkeeping. The closure returns a status string.
-    private func runJob(_ startStatus: String, _ work: @escaping () async throws -> String) {
+    private func runJob(_ startStatus: String, tracksPages: Bool = false, _ work: @escaping () async throws -> String) {
         guard !isBusy else {
             status = "Another operation is already in progress"
             return
         }
         isBusy = true
+        jobRetainedBytes = tracksPages ? pages.reduce(0) { $0 + ($1.processed?.retainedBytes ?? 0) } : 0
+        if tracksPages { jobPages = Dictionary(pages.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first }) }
         status = startStatus
         jobTask = Task {
             do {
@@ -507,6 +547,8 @@ final class AppModel {
                 self.status = "Error: \(error.localizedDescription)"
             }
             self.isBusy = false
+            self.jobPages.removeAll()
+            self.jobRetainedBytes = 0
             self.jobTask = nil
         }
     }

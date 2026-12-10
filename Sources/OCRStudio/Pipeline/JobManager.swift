@@ -50,11 +50,14 @@ struct ProcessedPage: Sendable {
     var dpi: Double
     var ocr: OCRPageResult
     var sourceName: String
+    var verticalDPI: Double? = nil
     var cropToContent: Bool = false
     var isScanned: Bool = false
 
+    var preparedBackingBytes: Int? = nil
+
     var retainedBytes: Int {
-        image.cgImage.bytesPerRow * image.height + original.cgImage.bytesPerRow * original.height
+        (preparedBackingBytes ?? image.cgImage.bytesPerRow * image.height) + original.cgImage.bytesPerRow * original.height
     }
 }
 
@@ -114,11 +117,11 @@ actor JobManager {
     }
 
     /// Run a single in-memory image (e.g. a freshly scanned page) through the pipeline.
-    func processImage(_ image: SendableImage, dpi: Double, name: String,
+    func processImage(_ image: SendableImage, dpi: Double, verticalDPI: Double? = nil, name: String,
                       settings: Settings,
                       cropToContent: Bool = false) async throws -> ProcessedPage {
         let page = IngestedPage(image: image, dpi: dpi, existingText: "",
-                                existingLines: [], hasTextLayer: false)
+                                existingLines: [], verticalDPI: verticalDPI, hasTextLayer: false)
         return try await processPage(page, sourceName: name, settings: settings,
                                      cropToContent: cropToContent)
     }
@@ -146,8 +149,8 @@ actor JobManager {
         }
         try Task.checkCancellation()
         return ProcessedPage(image: outImage, original: page.image,
-                             dpi: page.dpi, ocr: result, sourceName: sourceName,
-                             cropToContent: cropToContent)
+                             dpi: page.dpi, ocr: result, sourceName: sourceName, verticalDPI: page.verticalDPI,
+                             cropToContent: cropToContent, preparedBackingBytes: prepared.cgImage.bytesPerRow * prepared.height)
     }
 
     /// Crop only empty near-white margins. Visual ink (including photographs,
@@ -187,21 +190,25 @@ actor JobManager {
         return (SendableImage(cgImage: cropped), adjusted)
     }
 
-    private static func visualContentBounds(_ image: CGImage) -> CGRect? {
+    private static func visualContentBounds(_ image: CGImage, firstMarkOnly: Bool = false) -> CGRect? {
         let w = image.width, h = image.height
         guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8,
                                   bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
-                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return CGRect(x: 0, y: 0, width: w, height: h) }
         ctx.setFillColor(CGColor(gray: 1, alpha: 1))
         ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
-        guard let data = ctx.data else { return nil }
+        guard let data = ctx.data else { return CGRect(x: 0, y: 0, width: w, height: h) }
         let bytes = data.assumingMemoryBound(to: UInt8.self)
         var x0 = w, y0 = h, x1 = -1, y1 = -1
+        let whiteThreshold: UInt8 = firstMarkOnly ? 255 : 254
+        let stride = ctx.bytesPerRow
         for y in 0..<h {
+            if y.isMultiple(of: 64), Task.isCancelled { return CGRect(x: 0, y: 0, width: w, height: h) }
             for x in 0..<w {
-                let offset = y * ctx.bytesPerRow + x * 4
-                if min(bytes[offset], bytes[offset + 1], bytes[offset + 2]) < 254 {
+                let offset = y * stride + x * 4
+                if min(bytes[offset], bytes[offset + 1], bytes[offset + 2]) < whiteThreshold {
+                    if firstMarkOnly { return CGRect(x: x, y: y, width: 1, height: 1) }
                     x0 = min(x0, x); y0 = min(y0, y)
                     x1 = max(x1, x); y1 = max(y1, y)
                 }
@@ -218,32 +225,7 @@ actor JobManager {
             !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
         if hasText || !page.ocr.barcodes.isEmpty { return false }
-        return Self.inkCoverage(page.image.cgImage) < 0.004   // < 0.4% dark pixels
-    }
-
-    /// Fraction of dark ("ink") pixels in a downsampled grayscale copy of the image.
-    private static func inkCoverage(_ cg: CGImage) -> Double {
-        let maxDim = 600
-        let scale = min(1.0, Double(maxDim) / Double(max(cg.width, cg.height)))
-        let w = max(1, Int(Double(cg.width) * scale))
-        let h = max(1, Int(Double(cg.height) * scale))
-        guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8,
-                                  bytesPerRow: w, space: CGColorSpaceCreateDeviceGray(),
-                                  bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return 1.0 }
-        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
-        guard let data = ctx.data else { return 1.0 }
-
-        // Read the stride back rather than assuming rows are exactly `w` bytes —
-        // CoreGraphics is free to pad them.
-        let stride = ctx.bytesPerRow
-        guard stride >= w else { return 1.0 }
-        let ptr = data.bindMemory(to: UInt8.self, capacity: stride * h)
-        var dark = 0
-        for y in 0..<h {
-            let row = y * stride
-            for x in 0..<w where ptr[row + x] < 180 { dark += 1 }
-        }
-        return Double(dark) / Double(w * h)
+        return Self.visualContentBounds(page.original.cgImage, firstMarkOnly: true) == nil
     }
 
     private func shouldOCR(_ page: IngestedPage, policy: TextLayerPolicy) -> Bool {
@@ -266,25 +248,46 @@ actor JobManager {
 
     func writeSearchablePDF(_ pages: [ProcessedPage], to url: URL) async throws {
         let composable = pages.map {
-            ComposablePage(image: $0.image, ocr: $0.ocr, dpi: $0.dpi)
+            ComposablePage(image: $0.image, ocr: $0.ocr, dpi: $0.dpi, verticalDPI: $0.verticalDPI)
         }
         try await composer.makeSearchablePDF(pages: composable, to: url)
     }
 
     private struct PendingSidecar {
+        let source: URL
         let version: FileVersion
         let text: Data
         let pdfVersion: FileVersion
     }
     private var pendingSidecars: [URL: PendingSidecar] = [:]
 
+    func retainPendingSidecars(for sources: Set<URL>?, directory: URL?) {
+        pendingSidecars = pendingSidecars.filter { output, pending in
+            let expectedDir = directory ?? pending.source.deletingLastPathComponent()
+            return (sources?.contains(pending.source) ?? true) && output.deletingLastPathComponent().standardizedFileURL.path == expectedDir.standardizedFileURL.path
+        }
+    }
+
     /// Include the extension and a stable source-path digest, so distinct inputs
     /// (including inputs in different folders) never share an output name.
     static func outputURL(for source: URL, directory: URL) -> URL {
         let path = source.resolvingSymlinksInPath().standardizedFileURL.path
         let digest = SHA256.hash(data: Data(path.utf8)).map { String(format: "%02x", $0) }.joined()
-        let name = String(source.lastPathComponent.prefix(40))
+        var name = ""
+        for character in source.lastPathComponent.prefix(40) {
+            guard name.utf8.count + String(character).utf8.count <= 160 else { break }
+            name.append(character)
+        }
         return directory.appendingPathComponent("\(name)-\(digest)\(outputSuffix).pdf")
+    }
+
+    static func isGeneratedPDFName(_ url: URL) -> Bool {
+        let stem = url.deletingPathExtension().lastPathComponent
+        guard stem.hasSuffix(outputSuffix) else { return false }
+        let nameAndDigest = stem.dropLast(outputSuffix.count)
+        guard let separator = nameAndDigest.lastIndex(of: "-") else { return false }
+        let digest = nameAndDigest[nameAndDigest.index(after: separator)...]
+        return digest.utf8.count == 64 && digest.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
     }
 
     @discardableResult
@@ -320,7 +323,7 @@ actor JobManager {
         try AtomicFile.write(to: pdfURL) { try FileManager.default.copyItem(at: stagedPDF, to: $0) }
 
         let text = Data(Exporters.plainText(pages.map(\.ocr)).utf8)
-        pendingSidecars[pdfURL] = PendingSidecar(version: version, text: text,
+        pendingSidecars[pdfURL] = PendingSidecar(source: url, version: version, text: text,
                                                pdfVersion: try FileVersion.read(pdfURL))
         // Failure remains visible and retryable without rerunning OCR.
         try AtomicFile.write(text, to: textURL)

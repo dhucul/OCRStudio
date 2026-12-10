@@ -7,6 +7,7 @@ struct ComposablePage: Sendable {
     var image: SendableImage
     var ocr: OCRPageResult
     var dpi: Double
+    var verticalDPI: Double? = nil
 }
 
 /// Writes a searchable PDF: each page draws the scanned/source raster, then lays
@@ -44,8 +45,10 @@ actor PDFComposer {
             // so max() returns the NaN and it propagates into the media box.
             let dpi = page.dpi.isFinite && page.dpi > 0 ? page.dpi : 72.0
             let scale = CGFloat(72.0 / dpi)
+            let verticalDPI = page.verticalDPI ?? dpi
+            let scaleY = verticalDPI.isFinite && verticalDPI > 0 ? CGFloat(72 / verticalDPI) : scale
             let pageW = CGFloat(page.image.width) * scale
-            let pageH = CGFloat(page.image.height) * scale
+            let pageH = CGFloat(page.image.height) * scaleY
             let box = CGRect(x: 0, y: 0, width: pageW, height: pageH)
 
             // CoreGraphics wants the per-page media box as CFData (raw CGRect),
@@ -64,7 +67,7 @@ actor PDFComposer {
                 drawInvisibleText(line.text,
                                   pixelBox: line.box,
                                   imageHeight: page.image.height,
-                                  scale: scale,
+                                  scale: scale, scaleY: scaleY,
                                   in: ctx)
             }
 
@@ -99,12 +102,12 @@ actor PDFComposer {
     private static func drawInvisibleText(_ text: String,
                                    pixelBox: CGRect,
                                    imageHeight: Int,
-                                   scale: CGFloat,
+                                   scale: CGFloat, scaleY: CGFloat,
                                    in ctx: CGContext) {
         guard !text.isEmpty, pixelBox.width > 0, pixelBox.height > 0 else { return }
 
         let pdfBox = Geometry.pdfRect(fromPixelTopLeft: pixelBox,
-                                      imageHeight: imageHeight, scale: scale)
+                                      imageHeight: imageHeight, scale: scale, scaleY: scaleY)
         let fontSize = max(pdfBox.height, 1)
 
         // Font cascade so non-Latin scripts still produce real glyphs (not .notdef).

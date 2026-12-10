@@ -62,35 +62,24 @@ struct Settings: Codable, Sendable {
     /// retain their values when newer fields are introduced.
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
-        recognitionLanguages = try values.decodeIfPresent(
-            [String].self, forKey: .recognitionLanguages
-        ) ?? ["en-US"]
-        automaticLanguageDetection = try values.decodeIfPresent(
-            Bool.self, forKey: .automaticLanguageDetection
-        ) ?? true
-        detectBarcodes = try values.decodeIfPresent(
-            Bool.self, forKey: .detectBarcodes
-        ) ?? true
-        autoCropDeskew = try values.decodeIfPresent(
-            Bool.self, forKey: .autoCropDeskew
-        ) ?? false
-        enhanceContrast = try values.decodeIfPresent(
-            Bool.self, forKey: .enhanceContrast
-        ) ?? true
-        denoise = try values.decodeIfPresent(Bool.self, forKey: .denoise) ?? true
-        grayscale = try values.decodeIfPresent(Bool.self, forKey: .grayscale) ?? false
-        autoCropScannedPages = try values.decodeIfPresent(
-            Bool.self, forKey: .autoCropScannedPages
-        ) ?? true
-        skipBlankPages = try values.decodeIfPresent(
-            Bool.self, forKey: .skipBlankPages
-        ) ?? true
-        rasterDPI = try values.decodeIfPresent(Double.self, forKey: .rasterDPI) ?? 200
-        textLayerPolicy = try values.decodeIfPresent(
-            TextLayerPolicy.self, forKey: .textLayerPolicy
-        ) ?? .ocrIfSparse
-        outputDirectory = try values.decodeIfPresent(URL.self, forKey: .outputDirectory)
-        watchFolder = try values.decodeIfPresent(URL.self, forKey: .watchFolder)
+        self.init()
+        func value<T: Decodable>(_ key: CodingKeys, _ fallback: T) -> T {
+            (try? values.decode(T.self, forKey: key)) ?? fallback
+        }
+        recognitionLanguages = value(.recognitionLanguages, recognitionLanguages)
+        automaticLanguageDetection = value(.automaticLanguageDetection, automaticLanguageDetection)
+        detectBarcodes = value(.detectBarcodes, detectBarcodes)
+        autoCropDeskew = value(.autoCropDeskew, autoCropDeskew)
+        enhanceContrast = value(.enhanceContrast, enhanceContrast)
+        denoise = value(.denoise, denoise)
+        grayscale = value(.grayscale, grayscale)
+        autoCropScannedPages = value(.autoCropScannedPages, autoCropScannedPages)
+        skipBlankPages = value(.skipBlankPages, skipBlankPages)
+        let dpi = value(.rasterDPI, rasterDPI)
+        if dpi.isFinite, (36...1_200).contains(dpi) { rasterDPI = dpi }
+        textLayerPolicy = value(.textLayerPolicy, textLayerPolicy)
+        outputDirectory = try? values.decode(URL.self, forKey: .outputDirectory)
+        watchFolder = try? values.decode(URL.self, forKey: .watchFolder)
     }
 
     var preprocessOptions: ImagePreprocessOptions {

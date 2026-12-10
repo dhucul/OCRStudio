@@ -10,6 +10,7 @@ struct IngestedPage: Sendable {
     var dpi: Double
     var existingText: String      // text already present in the source (PDF text layer)
     var existingLines: [OCRLine]   // existing PDF text with geometry, when extractable
+    var verticalDPI: Double? = nil
     var hasTextLayer: Bool
 }
 
@@ -31,7 +32,9 @@ actor FileIngestor {
         var remaining = RasterBudget.maximumBytes
         for index in 0..<reader.pageCount {
             let page = try await reader.readPage(at: index, maximumBytes: remaining)
-            remaining -= page.image.cgImage.bytesPerRow * page.image.height * 2
+            let reserved = page.image.cgImage.bytesPerRow * page.image.height * 2
+            guard reserved <= remaining else { throw PipelineError.memoryLimit(url) }
+            remaining -= reserved
             pages.append(page)
         }
         guard !pages.isEmpty else { throw PipelineError.noPages(url) }
@@ -73,10 +76,14 @@ actor IngestReader {
             guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
                 throw PipelineError.unreadableFile(url)
             }
+            guard let identifier = CGImageSourceGetType(source) as String?,
+                  let format = UTType(identifier), format.conforms(to: .image) else {
+                throw PipelineError.unreadableFile(url)
+            }
             pdf = nil
             images = source
             let count = CGImageSourceGetCount(source)
-            pageCount = (ext == "tif" || ext == "tiff") ? count : min(count, 1)
+            pageCount = format.conforms(to: .tiff) ? count : min(count, 1)
         }
         guard pageCount > 0 else { throw PipelineError.noPages(url) }
     }
@@ -84,7 +91,9 @@ actor IngestReader {
     func readPage(at index: Int, maximumBytes: Int = RasterBudget.maximumBytes) throws -> IngestedPage {
         try Task.checkCancellation()
         guard (0..<pageCount).contains(index) else {
-            throw PipelineError.unreadablePage(url, page: index + 1)
+            throw CocoaError(.validationNumberTooLarge, userInfo: [
+                NSLocalizedDescriptionKey: "Page index \(index) is outside the valid range 0..<\(pageCount)."
+            ])
         }
         let page: IngestedPage
         if let pdf {
@@ -118,7 +127,7 @@ actor IngestReader {
         let sourcePixels = Double(pixelWidth) * Double(pixelHeight)
         if sourcePixels > Self.maximumPixels {
             let factor = (Self.maximumPixels / sourcePixels).squareRoot()
-            targetMaxPixelSize = max(1, Int(Double(targetMaxPixelSize) * factor))
+            targetMaxPixelSize = min(targetMaxPixelSize, max(1, Int(Double(maxPixelSize) * factor)))
         }
 
         let decodedScaleEstimate = Double(targetMaxPixelSize) / Double(maxPixelSize)
@@ -133,27 +142,27 @@ actor IngestReader {
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceThumbnailMaxPixelSize: targetMaxPixelSize
         ]
-        guard let cg = CGImageSourceCreateThumbnailAtIndex(src, index, options as CFDictionary)
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(src, index, options as CFDictionary),
+              CGImageSourceGetStatusAtIndex(src, index) == .statusComplete
         else { throw PipelineError.unreadablePage(url, page: index + 1) }
 
         // Use the image's real DPI (scanners write it) so the PDF is sized
         // correctly; fall back to 72 if absent or malformed.
         let horizontalDPI = (props?[kCGImagePropertyDPIWidth] as? NSNumber)?.doubleValue
         let verticalDPI = (props?[kCGImagePropertyDPIHeight] as? NSNumber)?.doubleValue
-        let candidates = [horizontalDPI, verticalDPI].compactMap { $0 }
-            .filter { $0.isFinite && $0 > 0 }
-        let nominalDPI = candidates.isEmpty
-            ? 72.0
-            : candidates.reduce(0, +) / Double(candidates.count)
-
-        // If the decode was capped above, the pixels no longer represent the
-        // source DPI — scale it or the composed PDF comes out physically wrong.
-        let decodedScale = Double(max(cg.width, cg.height)) / Double(maxPixelSize)
-        let imageDPI = nominalDPI * (decodedScale.isFinite && decodedScale > 0
-                                     ? decodedScale : 1.0)
+        func valid(_ value: Double?) -> Double? {
+            guard let value, value.isFinite, value > 0 else { return nil }
+            return value
+        }
+        let xDPI = valid(horizontalDPI) ?? valid(verticalDPI) ?? 72
+        let yDPI = valid(verticalDPI) ?? xDPI
+        let orientation = (props?[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+        let swap = (5...8).contains(orientation)
+        let imageDPI = Double(cg.width) / Double(swap ? pixelHeight : pixelWidth) * (swap ? yDPI : xDPI)
+        let outputYDPI = Double(cg.height) / Double(swap ? pixelWidth : pixelHeight) * (swap ? xDPI : yDPI)
 
         return IngestedPage(image: SendableImage(cgImage: cg), dpi: imageDPI,
-                            existingText: "", existingLines: [], hasTextLayer: false)
+                            existingText: "", existingLines: [], verticalDPI: outputYDPI, hasTextLayer: false)
     }
 
     private func ingestPDF(doc: PDFDocument, index: Int, maximumBytes: Int) throws -> IngestedPage {
@@ -161,9 +170,11 @@ actor IngestReader {
         guard let page = doc.page(at: index) else {
             throw PipelineError.unreadablePage(url, page: index + 1)
         }
-        let bounds = page.bounds(for: .mediaBox)
-        let rawWidth = bounds.width * scale
-        let rawHeight = bounds.height * scale
+        let bounds = page.bounds(for: .cropBox)
+        let pageTransform = page.transform(for: .cropBox)
+        let displayBounds = bounds.applying(pageTransform).standardized
+        let rawWidth = displayBounds.width * scale
+        let rawHeight = displayBounds.height * scale
         guard rawWidth.isFinite, rawHeight.isFinite,
               rawWidth > 0, rawHeight > 0,
               rawWidth <= Self.maximumDimension, rawHeight <= Self.maximumDimension,
@@ -183,14 +194,14 @@ actor IngestReader {
         ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
         ctx.fill(CGRect(x: 0, y: 0, width: pixelWidth, height: pixelHeight))
         ctx.scaleBy(x: scale, y: scale)
-        ctx.translateBy(x: -bounds.origin.x, y: -bounds.origin.y)
-        page.draw(with: .mediaBox, to: ctx)
+        // PDFKit applies the box origin and /Rotate during drawing.
+        page.draw(with: .cropBox, to: ctx)
 
         guard let cg = ctx.makeImage() else {
             throw PipelineError.unreadablePage(url, page: index + 1)
         }
-        let text = (page.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let lines = existingTextLines(on: page, pageBounds: bounds, scale: scale)
+        let lines = existingTextLines(on: page, pageBounds: bounds, transform: pageTransform, displayHeight: displayBounds.height, scale: scale)
+        let text = lines.map(\.text).joined(separator: "\n")
         return IngestedPage(image: SendableImage(cgImage: cg), dpi: dpi,
                             existingText: text, existingLines: lines,
                             hasTextLayer: !text.isEmpty)
@@ -200,25 +211,31 @@ actor IngestReader {
     /// same image-pixel/top-left coordinate space used by Vision results.
     private func existingTextLines(on page: PDFPage,
                                    pageBounds: CGRect,
+                                   transform: CGAffineTransform, displayHeight: CGFloat,
                                    scale: CGFloat) -> [OCRLine] {
         guard let pageText = page.string, !pageText.isEmpty,
               let selection = page.selection(
                 for: NSRange(location: 0, length: (pageText as NSString).length)
               ) else { return [] }
 
-        return selection.selectionsByLine().compactMap { lineSelection in
+        var lines: [OCRLine] = []
+        for lineSelection in selection.selectionsByLine() {
             guard let text = lineSelection.string?
                 .trimmingCharacters(in: .whitespacesAndNewlines),
-                  !text.isEmpty else { return nil }
-            let pdfBox = lineSelection.bounds(for: page).intersection(pageBounds)
-            guard !pdfBox.isNull, pdfBox.width > 0, pdfBox.height > 0 else { return nil }
+                  !text.isEmpty else { continue }
+            let pdfBox = lineSelection.bounds(for: page)
+            guard pdfBox.intersects(pageBounds), pdfBox.width > 0, pdfBox.height > 0 else { continue }
+            // A partially clipped line must be recognized from the visible raster.
+            guard pageBounds.contains(pdfBox) else { return [] }
+            let displayed = pdfBox.applying(transform).standardized
             let pixelBox = CGRect(
-                x: (pdfBox.minX - pageBounds.minX) * scale,
-                y: (pageBounds.maxY - pdfBox.maxY) * scale,
-                width: pdfBox.width * scale,
-                height: pdfBox.height * scale
+                x: displayed.minX * scale,
+                y: (displayHeight - displayed.maxY) * scale,
+                width: displayed.width * scale,
+                height: displayed.height * scale
             )
-            return OCRLine(text: text, box: pixelBox, confidence: 1.0, words: [])
+            lines.append(OCRLine(text: text, box: pixelBox, confidence: 1.0, words: []))
         }
+        return lines
     }
 }

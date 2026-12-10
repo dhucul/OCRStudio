@@ -10,6 +10,9 @@ actor WatchFolderService {
 
     typealias FileHandler = @MainActor @Sendable (URL) async -> Bool
 
+    typealias InventoryHandler = @Sendable (Set<URL>) async -> Void
+    private var onInventory: InventoryHandler?
+    private var previousInventory: Set<URL>?
     private var onFile: FileHandler?
     private var pollTask: Task<Void, Never>?
     private var folder: URL?
@@ -39,14 +42,15 @@ actor WatchFolderService {
         "tmp", "part", "crdownload", "download", "ds_store"
     ]
 
-    func setHandler(_ handler: FileHandler?) {
+    func setHandler(onInventory: InventoryHandler? = nil, _ handler: FileHandler?) {
+        self.onInventory = onInventory
         onFile = handler
     }
 
     func start(folder: URL, pollInterval: TimeInterval = 2.0) throws {
-        guard pollInterval.isFinite, pollInterval > 0, pollInterval <= 3_600 else {
+        guard pollInterval.isFinite, pollInterval >= 1e-9, pollInterval <= 3_600 else {
             throw CocoaError(.validationMissingMandatoryProperty, userInfo: [
-                NSLocalizedDescriptionKey: "The watch interval must be greater than zero and at most one hour."
+                NSLocalizedDescriptionKey: "The watch interval must be at least one nanosecond and at most one hour."
             ])
         }
         let values = try folder.resourceValues(forKeys: [.isDirectoryKey, .isReadableKey])
@@ -74,12 +78,16 @@ actor WatchFolderService {
                     break
                 }
                 guard !Task.isCancelled else { break }
-                await self?.poll(expectedGeneration: currentGeneration)
+                guard let self else { break }
+                await self.poll(expectedGeneration: currentGeneration)
             }
         }
     }
 
+    deinit { pollTask?.cancel() }
+
     func stop() {
+        previousInventory = nil
         generation = UUID()
         pollTask?.cancel()
         pollTask = nil
@@ -117,6 +125,11 @@ actor WatchFolderService {
             return // a transient folder error is retried on the next poll
         }
         let currentSet = Set(current)
+        if previousInventory != currentSet {
+            previousInventory = currentSet
+            await onInventory?(currentSet)
+            guard generation == expectedGeneration, !Task.isCancelled else { return }
+        }
 
         // Drop bookkeeping for files that disappeared. If the same path is created
         // again later, it is a new arrival and must be processed again.
@@ -178,8 +191,7 @@ actor WatchFolderService {
             let ext = url.pathExtension.lowercased()
             guard !Self.skippedExtensions.contains(ext),
                   FileIngestor.supportedExtensions.contains(ext),
-                  !url.deletingPathExtension().lastPathComponent
-                    .hasSuffix(JobManager.outputSuffix),
+                  !(ext == "pdf" && JobManager.isGeneratedPDFName(url)),
                   let values = try? url.resourceValues(forKeys: keys),
                   values.isRegularFile == true
             else { return false }

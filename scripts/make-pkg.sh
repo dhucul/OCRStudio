@@ -25,7 +25,8 @@ ditto "$APP_DIR" "$STAGE/Applications/$APP_NAME.app"
 
 pkgbuild --analyze --root "$STAGE" "$WORK/components.plist"
 # Never relocate installation to an older copy in Downloads or another folder.
-/usr/libexec/PlistBuddy -c 'Set :0:BundleIsRelocatable false' "$WORK/components.plist"
+/usr/libexec/PlistBuddy -c 'Set :0:BundleIsRelocatable false' "$WORK/components.plist" 2>/dev/null ||
+  /usr/libexec/PlistBuddy -c 'Add :0:BundleIsRelocatable bool false' "$WORK/components.plist"
 /usr/libexec/PlistBuddy -c 'Set :0:BundleOverwriteAction upgrade' "$WORK/components.plist"
 pkgbuild --root "$STAGE" --component-plist "$WORK/components.plist" \
   --identifier com.davidhucul.ocrstudio.installer --version "$VERSION" \
